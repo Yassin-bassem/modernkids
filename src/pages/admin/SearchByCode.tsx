@@ -105,20 +105,29 @@ const SearchByCode = () => {
         return;
       }
 
-      // Get order details for each order item
-      const orderIds = [...new Set(orderItems.map(item => item.order_id))];
-      const { data: ordersData, error: ordersError } = await supabase
-        .from('orders')
-        .select('id, order_number, customer_name, phone, created_at, status')
-        .in('id', orderIds)
-        .eq('version_id', activeVersion.id)
-        .order('created_at', { ascending: false });
-
-      if (ordersError) throw ordersError;
+      // Get order details for each order item with chunking and pagination safety
+      const orderIds = [...new Set(orderItems.map(item => item.order_id).filter(Boolean))];
+      const chunks: string[][] = [];
+      for (let i = 0; i < orderIds.length; i += 100) {
+        chunks.push(orderIds.slice(i, i + 100));
+      }
+      const orderPromises = chunks.map(chunk =>
+        fetchAllRows<any>((from, to) =>
+          supabase
+            .from('orders')
+            .select('id, order_number, customer_name, phone, created_at, status')
+            .in('id', chunk)
+            .eq('version_id', activeVersion.id)
+            .order('id', { ascending: true })
+            .range(from, to)
+        )
+      );
+      const ordersResults = await Promise.all(orderPromises);
+      const ordersMap = new Map<string, any>(ordersResults.flat().map(o => [o.id, o]));
 
       // Combine order items with order details
       const combinedData: OrderWithProduct[] = orderItems.map(item => {
-        const order = ordersData?.find(o => o.id === item.order_id);
+        const order = ordersMap.get(item.order_id);
         const itemMultiplier = getDescriptionMultiplier(item.product_description || targetProduct?.description);
         return {
           order_id: item.order_id,

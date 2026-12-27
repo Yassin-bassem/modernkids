@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, useRef, useCallback } from 'react';
 import { Eye, Edit2, Trash2, FileText, Search, ShoppingCart, Plus, Copy, FileSpreadsheet } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -14,7 +14,7 @@ import * as XLSX from 'xlsx';
 
 interface OrderItem {
   id: string;
-  product_id: string;
+  product_id: string | null;
   product_code: string;
   product_name: string;
   product_description: string | null;
@@ -85,6 +85,8 @@ const Orders = () => {
   const [duplicateDialogOpen, setDuplicateDialogOpen] = useState(false);
   const [searchCode, setSearchCode] = useState('');
   const [addProductCode, setAddProductCode] = useState('');
+  const [updatingItemId, setUpdatingItemId] = useState<string | null>(null);
+  const [addingProduct, setAddingProduct] = useState(false);
   const [duplicateCustomer, setDuplicateCustomer] = useState({
     customer_name: '',
     phone: '',
@@ -97,41 +99,57 @@ const Orders = () => {
     extra_info: '',
   });
 
+  const inFlightFetchRef = useRef<Promise<void> | null>(null);
+
+  const loadOrders = useCallback(async () => {
+    if (!activeVersion) return;
+    if (inFlightFetchRef.current) {
+      return inFlightFetchRef.current;
+    }
+    setLoading(true);
+    const fetchPromise = (async () => {
+      try {
+        const data = await fetchAllRows<any>((from, to) =>
+          supabase
+            .from('orders')
+            .select('*')
+            .eq('version_id', activeVersion.id)
+            .order('order_number', { ascending: false })
+            .range(from, to)
+        );
+        setOrders(data);
+      } catch {
+        toast.error('فشل في تحميل الطلبات');
+      } finally {
+        setLoading(false);
+        inFlightFetchRef.current = null;
+      }
+    })();
+    inFlightFetchRef.current = fetchPromise;
+    return fetchPromise;
+  }, [activeVersion]);
+
   useEffect(() => {
     if (activeVersion) {
       loadOrders();
 
+      let debounceTimer: ReturnType<typeof setTimeout> | null = null;
       const channel = supabase
         .channel('orders-changes')
         .on('postgres_changes', { event: '*', schema: 'public', table: 'orders' }, () => {
-          loadOrders();
+          if (debounceTimer) clearTimeout(debounceTimer);
+          debounceTimer = setTimeout(() => {
+            loadOrders();
+          }, 300);
         })
         .subscribe();
 
       return () => {
+        if (debounceTimer) clearTimeout(debounceTimer);
         supabase.removeChannel(channel);
       };
     }
-  }, [activeVersion]);
-
-  const loadOrders = async () => {
-    if (!activeVersion) return;
-    setLoading(true);
-    try {
-      const data = await fetchAllRows<any>((from, to) =>
-        supabase
-          .from('orders')
-          .select('*')
-          .eq('version_id', activeVersion.id)
-          .order('order_number', { ascending: false })
-          .range(from, to)
-      );
-      setOrders(data);
-    } catch {
-      toast.error('فشل في تحميل الطلبات');
-    }
-    setLoading(false);
-  };
+  }, [activeVersion, loadOrders]);
 
   const loadOrderItems = async (orderId: string) => {
     const { data } = await supabase
@@ -244,159 +262,227 @@ const Orders = () => {
     loadOrders();
   };
 
-  const handleDelete = async (id: string) => {
-    if (!confirm('هل أنت متأكد من حذف هذا الطلب؟')) return;
+  // Adjust product stock by piece delta (positive restores, negative deducts).
+  // Matches the DB trigger `deduct_stock_on_order`, which works in pieces (quantity * multiplier).
+  const adjustProductStock = async (productId: string | null, piecesDelta: number) => {
+    if (!productId || piecesDelta === 0) return;
+    const { data: product, error: fetchError } = await supabase
+      .from('products')
+      .select('stock_quantity')
+      .eq('id', productId)
+      .single();
+    if (fetchError || !product) return;
 
-    // First get order items to restore stock
-    const items = await loadOrderItems(id);
-    
-    // Restore stock for all items
-    for (const item of items) {
-      const { data: product } = await supabase.from('products').select('stock_quantity').eq('id', item.product_id).single();
-      if (product) {
-        await supabase.from('products').update({
-          stock_quantity: product.stock_quantity + item.quantity
-        }).eq('id', item.product_id);
-      }
-    }
-
-    const { error } = await supabase.from('orders').delete().eq('id', id);
-    if (error) {
-      toast.error('فشل في حذف الطلب');
-    } else {
-      // Reset order number sequence to continue from max existing order number
-      await supabase.rpc('reset_order_number_sequence');
-      toast.success('تم حذف الطلب');
-      loadOrders();
+    const { error: updateError } = await supabase
+      .from('products')
+      .update({ stock_quantity: product.stock_quantity + piecesDelta })
+      .eq('id', productId);
+    if (updateError) {
+      throw updateError;
     }
   };
 
-  const handleAddProductToOrder = async () => {
-    if (!selectedOrder || !addProductCode.trim() || !activeVersion) return;
+  const handleDelete = async (id: string) => {
+    if (!confirm('هل أنت متأكد من حذف هذا الطلب؟')) return;
 
-    const { data: product, error: productError } = await supabase
-      .from('products')
-      .select('*')
-      .eq('code', addProductCode.trim())
-      .eq('version_id', activeVersion.id)
+    // Load order items first (before cascade delete removes them)
+    const items = await loadOrderItems(id);
+
+    // Delete the order first so stock is only restored if deletion actually succeeds
+    const { data: deletedOrder, error } = await supabase
+      .from('orders')
+      .delete()
+      .eq('id', id)
+      .select('id')
       .maybeSingle();
 
-    if (productError || !product) {
-      toast.error('المنتج غير موجود');
+    if (error || !deletedOrder) {
+      toast.error('فشل في حذف الطلب');
       return;
     }
 
-    // Deduct stock
-    await supabase.from('products').update({
-      stock_quantity: product.stock_quantity - 1
-    }).eq('id', product.id);
+    // Aggregate pieces to restore per product (quantity * multiplier)
+    const restoreByProduct = new Map<string, number>();
+    for (const item of items) {
+      if (!item.product_id) continue;
+      const pieces = item.quantity * getDescriptionMultiplier(item.product_description);
+      restoreByProduct.set(item.product_id, (restoreByProduct.get(item.product_id) || 0) + pieces);
+    }
 
-    const { error } = await supabase.from('order_items').insert({
-      order_id: selectedOrder.id,
-      product_id: product.id,
-      product_code: product.code,
-      product_name: product.name,
-      product_description: product.description,
-      price: product.price,
-      quantity: 1,
-      version_id: activeVersion.id,
-    });
+    try {
+      for (const [productId, pieces] of restoreByProduct.entries()) {
+        await adjustProductStock(productId, pieces);
+      }
+    } catch {
+      toast.error('تم حذف الطلب لكن حدث خطأ أثناء استرجاع المخزون');
+    }
 
-    if (error) {
-      toast.error('فشل في إضافة المنتج');
-      // Restore stock on failure
-      await supabase.from('products').update({
-        stock_quantity: product.stock_quantity
-      }).eq('id', product.id);
-    } else {
+    // Reset order number sequence to continue from max existing order number
+    await supabase.rpc('reset_order_number_sequence');
+    toast.success('تم حذف الطلب');
+    loadOrders();
+  };
+
+  const handleAddProductToOrder = async () => {
+    if (!selectedOrder || !addProductCode.trim() || !activeVersion || addingProduct) return;
+
+    setAddingProduct(true);
+    try {
+      const { data: product, error: productError } = await supabase
+        .from('products')
+        .select('*')
+        .eq('code', addProductCode.trim())
+        .eq('version_id', activeVersion.id)
+        .maybeSingle();
+
+      if (productError || !product) {
+        toast.error('المنتج غير موجود');
+        return;
+      }
+
+      // If this product is already in the order, increment its quantity so stock
+      // adjusts cleanly by (1 * multiplier) instead of inserting a duplicate row.
+      const existingItem = selectedOrder.items?.find((i) => i.product_id === product.id);
+      if (existingItem) {
+        const updated = await handleUpdateItemQuantity(existingItem.id, existingItem.quantity + 1);
+        if (updated) {
+          setAddProductCode('');
+          toast.success('تم تحديث كمية المنتج');
+        }
+        return;
+      }
+
+      // Do NOT manually deduct stock before inserting — the database trigger
+      // `deduct_stock_on_order` fires AFTER INSERT on `order_items` and deducts
+      // (quantity * multiplier) pieces automatically.
+      const { error } = await supabase.from('order_items').insert({
+        order_id: selectedOrder.id,
+        product_id: product.id,
+        product_code: product.code,
+        product_name: product.name,
+        product_description: product.description,
+        price: product.price,
+        quantity: 1,
+        version_id: activeVersion.id,
+      });
+
+      if (error) {
+        toast.error('فشل في إضافة المنتج');
+        return;
+      }
+
       toast.success('تم إضافة المنتج');
       const items = await loadOrderItems(selectedOrder.id);
       setSelectedOrder({ ...selectedOrder, items });
       setAddProductCode('');
-      
+
       // Update order totals with description multiplier
       const newSubtotal = items.reduce((sum, item) => sum + calculateItemTotal(item), 0);
       await supabase.from('orders').update({
         subtotal: newSubtotal,
         total: newSubtotal - selectedOrder.deposit_amount,
       }).eq('id', selectedOrder.id);
-      
+
       loadOrders();
+    } finally {
+      setAddingProduct(false);
     }
   };
 
   const handleRemoveItem = async (itemId: string) => {
-    if (!selectedOrder) return;
+    if (!selectedOrder || updatingItemId) return;
 
-    // Get item to restore stock
-    const itemToRemove = selectedOrder.items?.find(i => i.id === itemId);
-    
-    const { error } = await supabase.from('order_items').delete().eq('id', itemId);
-    if (error) {
-      toast.error('فشل في حذف المنتج');
-    } else {
-      // Restore stock
-      if (itemToRemove) {
-        const { data: product } = await supabase.from('products').select('stock_quantity').eq('id', itemToRemove.product_id).single();
-        if (product) {
-          await supabase.from('products').update({
-            stock_quantity: product.stock_quantity + itemToRemove.quantity
-          }).eq('id', itemToRemove.product_id);
-        }
+    setUpdatingItemId(itemId);
+    try {
+      // Delete and return the deleted row so double-clicks cannot double-restore stock
+      const { data: deletedItem, error } = await supabase
+        .from('order_items')
+        .delete()
+        .eq('id', itemId)
+        .select('id, product_id, quantity, product_description')
+        .maybeSingle();
+
+      if (error) {
+        toast.error('فشل في حذف المنتج');
+        return;
       }
-      
+
+      if (deletedItem?.product_id) {
+        const piecesToRestore = deletedItem.quantity * getDescriptionMultiplier(deletedItem.product_description);
+        await adjustProductStock(deletedItem.product_id, piecesToRestore);
+      }
+
       const items = await loadOrderItems(selectedOrder.id);
       setSelectedOrder({ ...selectedOrder, items });
-      
+
       // Update order totals with description multiplier
       const newSubtotal = items.reduce((sum, item) => sum + calculateItemTotal(item), 0);
       await supabase.from('orders').update({
         subtotal: newSubtotal,
         total: newSubtotal - selectedOrder.deposit_amount,
       }).eq('id', selectedOrder.id);
-      
+
       loadOrders();
+    } catch {
+      toast.error('حدث خطأ أثناء استرجاع المخزون');
+    } finally {
+      setUpdatingItemId(null);
     }
   };
 
-  const handleUpdateItemQuantity = async (itemId: string, quantity: number) => {
-    if (!selectedOrder || quantity < 1) return;
+  const handleUpdateItemQuantity = async (itemId: string, quantity: number): Promise<boolean> => {
+    if (!selectedOrder || quantity < 1 || updatingItemId) return false;
 
-    // Get current item to calculate stock difference
-    const currentItem = selectedOrder.items?.find(i => i.id === itemId);
-    if (!currentItem) return;
-    
-    const quantityDiff = quantity - currentItem.quantity;
-    
-    // Update stock (negative diff means more items, so deduct; positive means fewer items, so restore)
-    const { data: product } = await supabase.from('products').select('stock_quantity').eq('id', currentItem.product_id).single();
-    if (product) {
-      await supabase.from('products').update({
-        stock_quantity: product.stock_quantity - quantityDiff
-      }).eq('id', currentItem.product_id);
-    }
+    setUpdatingItemId(itemId);
+    try {
+      // Read the authoritative current row from DB so quantityDiff is always exact
+      const { data: currentItem, error: fetchError } = await supabase
+        .from('order_items')
+        .select('id, product_id, quantity, product_description')
+        .eq('id', itemId)
+        .single();
 
-    const { error } = await supabase.from('order_items').update({ quantity }).eq('id', itemId);
-    if (error) {
-      toast.error('فشل في تحديث الكمية');
-      // Restore stock on failure
-      if (product) {
-        await supabase.from('products').update({
-          stock_quantity: product.stock_quantity
-        }).eq('id', currentItem.product_id);
+      if (fetchError || !currentItem) {
+        toast.error('فشل في قراءة بيانات المنتج');
+        return false;
       }
-    } else {
+
+      const quantityDiff = quantity - currentItem.quantity;
+      if (quantityDiff === 0) return false;
+
+      const { error } = await supabase
+        .from('order_items')
+        .update({ quantity })
+        .eq('id', itemId);
+
+      if (error) {
+        toast.error('فشل في تحديث الكمية');
+        return false;
+      }
+
+      // Deduct/restore by (quantityDiff * multiplier) pieces
+      // Positive diff = ordered more -> deduct (negative delta)
+      // Negative diff = ordered less -> restore (positive delta)
+      const piecesDelta = -(quantityDiff * getDescriptionMultiplier(currentItem.product_description));
+      await adjustProductStock(currentItem.product_id, piecesDelta);
+
       const items = await loadOrderItems(selectedOrder.id);
       setSelectedOrder({ ...selectedOrder, items });
-      
+
       // Update order totals with description multiplier
       const newSubtotal = items.reduce((sum, item) => sum + calculateItemTotal(item), 0);
       await supabase.from('orders').update({
         subtotal: newSubtotal,
         total: newSubtotal - selectedOrder.deposit_amount,
       }).eq('id', selectedOrder.id);
-      
+
       loadOrders();
+      return true;
+    } catch {
+      toast.error('حدث خطأ أثناء تحديث المخزون');
+      return false;
+    } finally {
+      setUpdatingItemId(null);
     }
   };
 
@@ -1060,21 +1146,16 @@ const Orders = () => {
                             customer_name: selectedOrder.customer_name,
                           }).eq('order_id', selectedOrder.id);
                         } else {
-                          // Create new deposit - need to get version_id from the order
-                          const { data: orderVersion } = await supabase
-                            .from('orders')
-                            .select('version_id')
-                            .eq('id', selectedOrder.id)
-                            .single();
-                          
-                          if (orderVersion) {
+                          // Create new deposit - use activeVersion.id directly, avoiding extra query to orders
+                          const versionId = activeVersion?.id;
+                          if (versionId) {
                             await supabase.from('deposits').insert({
                               order_id: selectedOrder.id,
                               order_number: selectedOrder.order_number,
                               customer_name: selectedOrder.customer_name,
                               amount: selectedOrder.deposit_amount,
                               method: selectedOrder.deposit_method,
-                              version_id: orderVersion.version_id,
+                              version_id: versionId,
                             });
                           }
                         }
@@ -1102,7 +1183,7 @@ const Orders = () => {
                     onChange={(e) => setAddProductCode(e.target.value)}
                     dir="ltr"
                   />
-                  <Button onClick={handleAddProductToOrder} className="gap-2">
+                  <Button onClick={handleAddProductToOrder} disabled={addingProduct || !!updatingItemId} className="gap-2">
                     <Plus className="h-4 w-4" />
                     إضافة
                   </Button>
@@ -1133,6 +1214,7 @@ const Orders = () => {
                                 type="number"
                                 min="1"
                                 value={item.quantity}
+                                disabled={updatingItemId === item.id || addingProduct}
                                 onChange={(e) => handleUpdateItemQuantity(item.id, parseInt(e.target.value) || 1)}
                                 className="w-20"
                                 dir="ltr"
@@ -1140,7 +1222,13 @@ const Orders = () => {
                             </td>
                             <td className="p-3 font-bold">{itemTotal.toFixed(2)} ج.م</td>
                             <td className="p-3">
-                              <Button size="sm" variant="ghost" className="text-destructive" onClick={() => handleRemoveItem(item.id)}>
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                className="text-destructive"
+                                disabled={updatingItemId === item.id || addingProduct}
+                                onClick={() => handleRemoveItem(item.id)}
+                              >
                                 <Trash2 className="h-4 w-4" />
                               </Button>
                             </td>
